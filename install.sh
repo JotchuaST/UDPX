@@ -14,13 +14,10 @@ CONFIG_DIR="/etc/udpx"
 SERVICE_NAME="udpx-server"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" 2>/dev/null && pwd || pwd)"
 
-# ---- Descarga de archivos desde GitHub ----
-# Cambia esta linea por tu repo (raw), p.ej. https://raw.githubusercontent.com/USUARIO/REPO/main
-REPO_RAW="${REPO_RAW:-https://raw.githubusercontent.com/TU_USUARIO/TU_REPO/main}"
+REPO_RAW="${REPO_RAW:-https://raw.githubusercontent.com/JotchuaST/UDPX/main}"
 TMP_DIR="$(mktemp -d)"
 trap 'rm -rf "${TMP_DIR}"' EXIT
 
-# fetch_file <nombre> <destino>: usa el archivo local junto a install.sh si existe; si no, lo descarga
 fetch_file() {
   local name="$1" dest="$2"
   if [ -f "${SCRIPT_DIR}/${name}" ]; then

@@ -93,11 +93,13 @@ EXT
   fi
 
   if [ ! -f "${OVPN_DIR}/ta.key" ]; then
-    {
-      echo "-----BEGIN OpenVPN Static key V1-----"
-      openssl rand -hex 256 | fold -w 32
-      echo "-----END OpenVPN Static key V1-----"
-    } > "${OVPN_DIR}/ta.key"
+    openvpn --genkey secret "${OVPN_DIR}/ta.key" >/dev/null 2>&1 \
+      || openvpn --genkey --secret "${OVPN_DIR}/ta.key" >/dev/null 2>&1 \
+      || {
+        echo "-----BEGIN OpenVPN Static key V1-----"
+        openssl rand -hex 256 | fold -w 32
+        echo "-----END OpenVPN Static key V1-----"
+      } > "${OVPN_DIR}/ta.key"
     chmod 600 "${OVPN_DIR}/ta.key"
   fi
 }
@@ -212,8 +214,8 @@ Wants=network-online.target
 [Service]
 Type=oneshot
 RemainAfterExit=yes
-ExecStart=/bin/sh -c '${ipt} -t nat -C POSTROUTING -s ${VPN_SUBNET}/24 -o ${iface} -j MASQUERADE || ${ipt} -t nat -A POSTROUTING -s ${VPN_SUBNET}/24 -o ${iface} -j MASQUERADE'
-ExecStop=/bin/sh -c '${ipt} -t nat -D POSTROUTING -s ${VPN_SUBNET}/24 -o ${iface} -j MASQUERADE || true'
+ExecStart=/bin/sh -c '${ipt} -t nat -C POSTROUTING -s ${VPN_SUBNET}/24 -o ${iface} -j MASQUERADE 2>/dev/null || ${ipt} -t nat -A POSTROUTING -s ${VPN_SUBNET}/24 -o ${iface} -j MASQUERADE; ${ipt} -C FORWARD -s ${VPN_SUBNET}/24 -j ACCEPT 2>/dev/null || ${ipt} -I FORWARD 1 -s ${VPN_SUBNET}/24 -j ACCEPT; ${ipt} -C FORWARD -d ${VPN_SUBNET}/24 -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT 2>/dev/null || ${ipt} -I FORWARD 1 -d ${VPN_SUBNET}/24 -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT'
+ExecStop=/bin/sh -c '${ipt} -t nat -D POSTROUTING -s ${VPN_SUBNET}/24 -o ${iface} -j MASQUERADE 2>/dev/null || true; ${ipt} -D FORWARD -s ${VPN_SUBNET}/24 -j ACCEPT 2>/dev/null || true; ${ipt} -D FORWARD -d ${VPN_SUBNET}/24 -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT 2>/dev/null || true'
 
 [Install]
 WantedBy=multi-user.target
@@ -290,6 +292,10 @@ $(cat "${OVPN_DIR}/ta.key")
 </tls-auth>
 OVPN
   chmod 600 "${OVPN_CLIENT_FILE}"
+  if [ -d /root ]; then
+    cp -f "${OVPN_CLIENT_FILE}" /root/udpx-client.ovpn
+    chmod 600 /root/udpx-client.ovpn
+  fi
 }
 
 install_openvpn() {
@@ -409,12 +415,12 @@ SERVER_IP="$(ip -4 route get 1.1.1.1 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($
 
 echo ""
 echo "UDPX instalado y activo."
-echo "Host: ${SERVER_IP:-<IP_VPS>}"
-echo "Upstream: ${UPSTREAM_HOST}:${UPSTREAM_PORT}"
-echo "# udpa-port=${PORT}"
-echo "# udpa-server-public-key=${PUBKEY}"
-echo "Estado: systemctl status ${SERVICE_NAME} --no-pager"
-[ -x /usr/local/bin/udpx-menu ] && echo "Menu: sudo udpx-menu"
+echo "Host       : ${SERVER_IP:-<IP_VPS>}"
+echo "UDPA Port  : ${PORT}"
+echo "Public Key : ${PUBKEY}"
+echo "Upstream   : ${UPSTREAM_HOST}:${UPSTREAM_PORT}"
+echo "Estado     : systemctl status ${SERVICE_NAME} --no-pager"
+[ -x /usr/local/bin/udpx-menu ] && echo "Menu       : sudo udpx-menu"
 
 if [ -f "${OVPN_CLIENT_FILE}" ]; then
   echo ""
@@ -423,9 +429,14 @@ if [ -f "${OVPN_CLIENT_FILE}" ]; then
   else
     echo "OpenVPN instalado pero NO arranco. Revisa: journalctl -u ${OVPN_SERVICE} -n 30 --no-pager"
   fi
-  echo "Archivo OVPN: ${OVPN_CLIENT_FILE}"
+  echo "Archivo OVPN: ${OVPN_CLIENT_FILE} (copia: /root/udpx-client.ovpn)"
   if [ -f "${CREDS_FILE}" ]; then
-    echo "Usuario : $(grep -m1 '^usuario=' "${CREDS_FILE}" | cut -d= -f2-)"
-    echo "Password: $(grep -m1 '^password=' "${CREDS_FILE}" | cut -d= -f2-)"
+    echo "Usuario     : $(grep -m1 '^usuario=' "${CREDS_FILE}" | cut -d= -f2-)"
+    echo "Password    : $(grep -m1 '^password=' "${CREDS_FILE}" | cut -d= -f2-)"
   fi
+  echo ""
+  echo "========== COPIAR PERFIL OVPN =========="
+  cat "${OVPN_CLIENT_FILE}"
+  echo ""
+  echo "=========== FIN PERFIL OVPN ============"
 fi

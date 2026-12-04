@@ -53,6 +53,7 @@ apply() {
   else
     echo "${R}El servicio no arranco.${N} Revisa: journalctl -u ${SERVICE_NAME} -n 30 --no-pager"
   fi
+  refresh_ovpn >/dev/null 2>&1 || true
 }
 
 server_ip() {
@@ -273,7 +274,6 @@ uninstall() {
   local port; port="$(get_arg --port)"
   systemctl disable --now "$SERVICE_NAME" >/dev/null 2>&1
   rm -f "$UNIT"; systemctl daemon-reload
-  rm -f /usr/local/bin/udpx-menu
   rm -rf "$INSTALL_DIR"
   confirm "Borrar tambien las claves en ${CONFIG_DIR}?" && rm -rf "$CONFIG_DIR"
   ufw_active && ufw delete allow "${port}/udp" >/dev/null 2>&1
@@ -295,17 +295,19 @@ maint_menu() {
 }
 
 # ---------- OVPN del cliente ----------
-# Reescribe las lineas "# udpa-*" del .ovpn con el puerto y la clave publica actuales
 refresh_ovpn() {
-  local port pk hw mode decoy tmp
+  [ -f "$OVPN_FILE" ] || return 1
+  local port up_port pk hw mode decoy ip tmp
   port="$(get_arg --port)"
+  up_port="$(get_arg --upstream-port)"
+  ip="$(server_ip)"; : "${ip:=<IP_VPS>}"
   pk="$(pubkey)"
   [ -n "$pk" ] || { echo "${R}No se pudo leer la clave publica.${N}"; return 1; }
   hw="$(sed -n 's/^# udpa-hwid=//p' "$OVPN_FILE" | head -1)";    : "${hw:=test-device-001}"
   mode="$(sed -n 's/^# udpa-mode=//p' "$OVPN_FILE" | head -1)";  : "${mode:=secure}"
   decoy="$(sed -n 's/^# udpa-decoy=//p' "$OVPN_FILE" | head -1)"; : "${decoy:=dns}"
   tmp="$(mktemp)"
-  awk -v hw="$hw" -v mode="$mode" -v decoy="$decoy" -v port="$port" -v pk="$pk" '
+  awk -v hw="$hw" -v mode="$mode" -v decoy="$decoy" -v port="$port" -v pk="$pk" -v ip="$ip" -v up_port="$up_port" '
     function emit() {
       print "# udpa-hwid=" hw
       print "# udpa-mode=" mode
@@ -315,33 +317,97 @@ refresh_ovpn() {
       done = 1
     }
     /^# udpa-/ { next }
+    /^remote / && !r_done { print "remote " ip " " up_port; r_done = 1; next }
     { print }
     /^proto udp$/ && !done { emit() }
-    END { if (!done) emit() }
+    END {
+      if (!done) emit()
+      if (!r_done) print "remote " ip " " up_port
+    }
   ' "$OVPN_FILE" > "$tmp" && cat "$tmp" > "$OVPN_FILE"
   rm -f "$tmp"
+  if [ -d /root ]; then
+    cp -f "$OVPN_FILE" /root/udpx-client.ovpn
+    chmod 600 /root/udpx-client.ovpn
+  fi
 }
 
-show_ovpn() {
-  if [ ! -f "$OVPN_FILE" ]; then
-    echo "${R}No existe ${OVPN_FILE}.${N}"
-    echo "Ejecuta el install.sh actualizado para instalar OpenVPN y generarlo."
-    return
-  fi
-  refresh_ovpn || return
-  local user pass
+show_app_fields() {
+  local user pass hw mode decoy
   user="$(grep -m1 '^usuario=' "$CREDS_FILE" 2>/dev/null | cut -d= -f2-)"
   pass="$(grep -m1 '^password=' "$CREDS_FILE" 2>/dev/null | cut -d= -f2-)"
-  echo "${B}Archivo OVPN :${N} ${OVPN_FILE}"
-  echo "${B}Usuario      :${N} ${user:-n/d}"
-  echo "${B}Password     :${N} ${pass:-n/d}"
-  echo "${B}Servidor     :${N} $(grep -m1 '^remote ' "$OVPN_FILE")"
-  echo
-  echo "${C}--- Lineas UDPX (ya incluidas en el archivo) ---${N}"
-  grep '^# udpa-' "$OVPN_FILE"
-  echo
-  echo "${C}--- Archivo completo ---${N}"
-  cat "$OVPN_FILE"
+  hw="$(sed -n 's/^# udpa-hwid=//p' "$OVPN_FILE" 2>/dev/null | head -1)";    : "${hw:=test-device-001}"
+  mode="$(sed -n 's/^# udpa-mode=//p' "$OVPN_FILE" 2>/dev/null | head -1)";  : "${mode:=secure}"
+  decoy="$(sed -n 's/^# udpa-decoy=//p' "$OVPN_FILE" 2>/dev/null | head -1)"; : "${decoy:=dns}"
+  echo "${C}${B}--- Campos para poner en la App ---${N}"
+  echo " Remote Host       : $(server_ip)"
+  echo " UDPA Port         : $(get_arg --port)"
+  echo " Server Public Key : $(pubkey)"
+  echo " HWID              : ${hw}"
+  echo " Mode              : ${mode}"
+  echo " Decoy             : ${decoy}"
+  echo " Username          : ${user:-n/d}"
+  echo " Password          : ${pass:-n/d}"
+  echo " Archivo OVPN      : ${OVPN_FILE}"
+  [ -f /root/udpx-client.ovpn ] && echo " Copia en /root    : /root/udpx-client.ovpn"
+}
+
+edit_ovpn_udpa() {
+  [ -f "$OVPN_FILE" ] || { echo "${R}No existe ${OVPN_FILE}.${N}"; return; }
+  local hw mode decoy cur_hw cur_mode cur_decoy tmp
+  cur_hw="$(sed -n 's/^# udpa-hwid=//p' "$OVPN_FILE" | head -1)";    : "${cur_hw:=test-device-001}"
+  cur_mode="$(sed -n 's/^# udpa-mode=//p' "$OVPN_FILE" | head -1)";  : "${cur_mode:=secure}"
+  cur_decoy="$(sed -n 's/^# udpa-decoy=//p' "$OVPN_FILE" | head -1)"; : "${cur_decoy:=dns}"
+  read -rp "HWID [${cur_hw}]: " hw; : "${hw:=$cur_hw}"
+  read -rp "Modo (secure/fast) [${cur_mode}]: " mode; : "${mode:=$cur_mode}"
+  read -rp "Decoy (dns/none) [${cur_decoy}]: " decoy; : "${decoy:=$cur_decoy}"
+  tmp="$(mktemp)"
+  awk -v hw="$hw" -v mode="$mode" -v decoy="$decoy" '
+    /^# udpa-hwid=/ { print "# udpa-hwid=" hw; next }
+    /^# udpa-mode=/ { print "# udpa-mode=" mode; next }
+    /^# udpa-decoy=/ { print "# udpa-decoy=" decoy; next }
+    { print }
+  ' "$OVPN_FILE" > "$tmp" && cat "$tmp" > "$OVPN_FILE"
+  rm -f "$tmp"
+  refresh_ovpn
+  echo "${G}Directivas UDPX actualizadas en ${OVPN_FILE}.${N}"
+}
+
+ovpn_menu() {
+  while true; do
+    clear; echo "${B}--- Perfil OVPN para la App ---${N}"
+    if [ ! -f "$OVPN_FILE" ]; then
+      echo "${R}No existe ${OVPN_FILE}.${N}"
+      echo "Ejecuta install.sh para instalar OpenVPN y generarlo."
+      pause; return
+    fi
+    refresh_ovpn || { pause; return; }
+    show_app_fields
+    echo
+    echo " 1) Imprimir perfil OVPN completo (sin limpiar pantalla)"
+    echo " 2) Imprimir perfil OVPN con pausas (pantalla por pantalla)"
+    echo " 3) Mostrar perfil OVPN en Base64 (1 linea)"
+    echo " 4) Editar HWID / modo / decoy del OVPN"
+    echo " 0) Volver"
+    echo
+    read -rp "Opcion: " o; echo
+    case "$o" in
+      1) echo "========== COPIAR PERFIL OVPN =========="
+         cat "$OVPN_FILE"
+         echo
+         echo "=========== FIN PERFIL OVPN ============"
+         pause ;;
+      2) cat "$OVPN_FILE" | less -R ;;
+      3) echo "========== OVPN BASE64 =========="
+         base64 -w0 "$OVPN_FILE" 2>/dev/null || base64 "$OVPN_FILE" | tr -d '\n'
+         echo
+         echo "================================="
+         pause ;;
+      4) edit_ovpn_udpa; pause ;;
+      0) return ;;
+      *) echo "Opcion invalida."; pause ;;
+    esac
+  done
 }
 
 # ---------- Estado UDP / OpenVPN ----------
@@ -417,7 +483,7 @@ while true; do
   case "$opt" in
     1) svc_menu ;; 2) cfg_menu ;; 3) key_menu ;;
     4) log_menu ;; 5) diag_menu ;; 6) maint_menu ;;
-    7) clear; show_ovpn; pause ;;
+    7) ovpn_menu ;;
     8) clear; status_screen; pause ;;
     0) exit 0 ;;
     *) ;;
